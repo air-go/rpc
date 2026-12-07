@@ -47,7 +47,7 @@ func OpentelemetryMiddleware() gin.HandlerFunc {
 		ctx = c.Request.Context()
 
 		request := logger.FindField(ctx, logger.Request)
-		req, _ := request.Value().(string)
+		req, _ := conversion.JsonEncode(request.Value())
 
 		response := logger.FindField(ctx, logger.Response)
 		resp, _ := conversion.JsonEncode(response.Value())

@@ -31,7 +31,7 @@ func TimeoutMiddleware(timeout time.Duration) func(c *gin.Context) {
 		}
 
 		ctx, cancel := context.WithTimeout(c.Request.Context(), remain)
-		_ = cancel
+		defer cancel()
 
 		ctx = SetStart(ctx, remain.Milliseconds())
 

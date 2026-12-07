@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -16,6 +18,7 @@ import (
 
 	client "github.com/air-go/rpc/client/http"
 	"github.com/air-go/rpc/library/app"
+	"github.com/air-go/rpc/library/httputil/bodylog"
 	"github.com/air-go/rpc/library/logger"
 	"github.com/air-go/rpc/library/servicer"
 )
@@ -24,6 +27,20 @@ type RPC struct {
 	logger        logger.Logger
 	beforePlugins []client.BeforeRequestPlugin
 	afterPlugins  []client.AfterRequestPlugin
+
+	// clients are cached per service name so that connection pools, TLS
+	// handshakes and certificate parsing are reused across requests instead
+	// of being rebuilt on every Send.
+	clientsMtx sync.RWMutex
+	clients    map[string]*http.Client
+
+	maxConnsPerHost     int
+	maxIdleConnsPerHost int
+
+	// bodyLogMaxBytes controls request and response body logging:
+	// <= 0 (default) disables body logging, > 0 logs bodies truncated to
+	// maxBytes via bodylog.
+	bodyLogMaxBytes int
 }
 
 var _ client.Client = (*RPC)(nil)
@@ -42,13 +59,44 @@ func WithAfterPlugins(plugins ...client.AfterRequestPlugin) Option {
 	return func(r *RPC) { r.afterPlugins = plugins }
 }
 
+// WithLogBody enables request and response body logging truncated to
+// maxBytes. By default body logging is disabled.
+func WithLogBody(maxBytes int) Option {
+	return func(r *RPC) { r.bodyLogMaxBytes = maxBytes }
+}
+
+// WithMaxConnsPerHost sets MaxConnsPerHost of cached transports.
+func WithMaxConnsPerHost(n int) Option {
+	return func(r *RPC) { r.maxConnsPerHost = n }
+}
+
+// WithMaxIdleConnsPerHost sets MaxIdleConnsPerHost of cached transports.
+func WithMaxIdleConnsPerHost(n int) Option {
+	return func(r *RPC) { r.maxIdleConnsPerHost = n }
+}
+
 func New(opts ...Option) *RPC {
-	r := &RPC{}
+	r := &RPC{
+		clients:             make(map[string]*http.Client),
+		maxConnsPerHost:     30,
+		maxIdleConnsPerHost: 30,
+	}
 	for _, o := range opts {
 		o(r)
 	}
 
 	return r
+}
+
+// CloseIdleConnections closes idle connections of all cached clients, for
+// graceful shutdown.
+func (r *RPC) CloseIdleConnections() {
+	r.clientsMtx.RLock()
+	defer r.clientsMtx.RUnlock()
+
+	for _, cli := range r.clients {
+		cli.CloseIdleConnections()
+	}
 }
 
 func (r *RPC) Send(ctx context.Context, request client.Request, response client.Response) (err error) {
@@ -73,9 +121,7 @@ func (r *RPC) Send(ctx context.Context, request client.Request, response client.
 		logger.Reflect(logger.Method, request.GetMethod()),
 		logger.Reflect(logger.ClientIP, app.LocalIP()),
 		logger.Reflect(logger.ClientPort, app.Port()),
-		logger.Reflect(logger.Request, request.GetBody()),
-		logger.Reflect(logger.API, request.GetPath()),
-		logger.Reflect(logger.Request, request.GetBody()))
+		logger.Reflect(logger.API, request.GetPath()))
 
 	defer func() {
 		if assert.IsNil(r.logger) {
@@ -129,6 +175,8 @@ func (r *RPC) Send(ctx context.Context, request client.Request, response client.
 	if err != nil {
 		return
 	}
+
+	r.logRequestBody(ctx, req)
 
 	_, err = r.send(ctx, cli, service, node, req, response)
 
@@ -206,6 +254,25 @@ func (r *RPC) buildRequest(ctx context.Context, request client.Request, uu *url.
 	return
 }
 
+// logRequestBody samples the encoded request body for logging. The consumed
+// bytes are written back so the request is sent as usual.
+func (r *RPC) logRequestBody(ctx context.Context, req *http.Request) {
+	if r.bodyLogMaxBytes <= 0 || req.Body == nil {
+		return
+	}
+
+	head, truncated, err := bodylog.ReadHead(req.Body, r.bodyLogMaxBytes)
+	if err != nil {
+		return
+	}
+
+	req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head), req.Body))
+
+	s := bodylog.SampleBytes(head, req.Header.Get("Content-Type"), r.bodyLogMaxBytes)
+	s.Truncated = truncated
+	logger.AddField(ctx, logger.Reflect(logger.Request, s))
+}
+
 func (r *RPC) beforeSend(ctx context.Context, req *http.Request) (err error) {
 	// check context cancel
 	if err = ctx.Err(); err != nil {
@@ -245,23 +312,60 @@ func (r *RPC) send(ctx context.Context, cli *http.Client, service servicer.Servi
 	_ = r.afterSend(ctx, req, resp)
 
 	if err != nil {
+		// The request failed: release the body to avoid leaking the connection.
+		drainAndCloseBody(resp)
 		return
 	}
-	// This don't close body !!!
 
 	logger.AddField(ctx, logger.Reflect(logger.ResponseHeader, resp.Header))
 	logger.AddField(ctx, logger.Reflect(logger.Status, resp.StatusCode))
 
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("http code is %d", resp.StatusCode)
+		// Drain a small part so the connection can be reused, then close.
+		drainAndCloseBody(resp)
 		return
 	}
 
 	err = response.HandleResponse(ctx)
 
-	logger.AddField(ctx, logger.Reflect(logger.Response, response.GetBody()))
+	r.logResponseBody(ctx, response, resp)
+
+	// HandleResponse reads the whole body and closes it, but make sure it is
+	// released even when reading or decoding failed halfway.
+	if err != nil {
+		drainAndCloseBody(resp)
+	}
 
 	return
+}
+
+// logResponseBody samples the response body for logging when body logging is
+// enabled. DataResponse raw bytes are truncated; custom Response
+// implementations fall back to logging the decoded body as-is.
+func (r *RPC) logResponseBody(ctx context.Context, response client.Response, resp *http.Response) {
+	if r.bodyLogMaxBytes <= 0 || resp == nil {
+		return
+	}
+
+	if dr, ok := response.(*client.DataResponse); ok {
+		s := bodylog.SampleBytes(dr.RawBody(), resp.Header.Get("Content-Type"), r.bodyLogMaxBytes)
+		logger.AddField(ctx, logger.Reflect(logger.Response, s))
+		return
+	}
+
+	logger.AddField(ctx, logger.Reflect(logger.Response, response.GetBody()))
+}
+
+// drainAndCloseBody discards a bounded amount of the remaining body and
+// closes it, so the underlying connection can go back to the pool.
+func drainAndCloseBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, bodylog.DefaultMaxBytes))
+	_ = resp.Body.Close()
 }
 
 func (r *RPC) afterSend(ctx context.Context, req *http.Request, resp *http.Response) (err error) {
@@ -283,47 +387,80 @@ func (r *RPC) getClient(ctx context.Context, serviceName string, service service
 		return
 	}
 
-	address := node.Addr().String()
+	r.clientsMtx.RLock()
+	cli, ok := r.clients[serviceName]
+	r.clientsMtx.RUnlock()
+	if ok {
+		client = cli
+		return
+	}
 
-	tp := &http.Transport{
-		MaxIdleConnsPerHost: 30,
-		MaxConnsPerHost:     30,
+	r.clientsMtx.Lock()
+	defer r.clientsMtx.Unlock()
+
+	// Double check, another request may have built the client meanwhile.
+	if cli, ok = r.clients[serviceName]; ok {
+		client = cli
+		return
+	}
+
+	cli = &http.Client{Transport: newTransport(serviceName, service, r.maxConnsPerHost, r.maxIdleConnsPerHost)}
+	r.clients[serviceName] = cli
+
+	client = cli
+	return
+}
+
+// newTransport builds a transport whose connection pool lives for the whole
+// service lifetime. TLS certificates are parsed once instead of on every
+// dial, and connections are dialed by the address of the picked node carried
+// by the request URL.
+func newTransport(serviceName string, service servicer.Servicer, maxConnsPerHost, maxIdleConnsPerHost int) *http.Transport {
+	var (
+		tlsOnce sync.Once
+		tlsPool *x509.CertPool
+		tlsCrt  tls.Certificate
+		tlsErr  error
+	)
+
+	return &http.Transport{
+		MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		MaxConnsPerHost:     maxConnsPerHost,
 		IdleConnTimeout:     time.Minute,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, err := (&net.Dialer{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 60 * time.Second,
-			}).DialContext(ctx, "tcp", address)
-			if err != nil {
-				return nil, err
-			}
-			return conn, nil
+			}).DialContext(ctx, network, addr)
 		},
-		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			pool := x509.NewCertPool()
-			pool.AppendCertsFromPEM(service.GetCaCrt())
-			cliCrt, err := tls.X509KeyPair(service.GetClientPem(), service.GetClientKey())
-			if err != nil {
-				err = errors.New("server pem error " + err.Error())
-				return nil, err
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			tlsOnce.Do(func() {
+				pool := x509.NewCertPool()
+				pool.AppendCertsFromPEM(service.GetCaCrt())
+				cliCrt, err := tls.X509KeyPair(service.GetClientPem(), service.GetClientKey())
+				if err != nil {
+					tlsErr = errors.New("client pem error " + err.Error())
+					return
+				}
+				tlsPool, tlsCrt = pool, cliCrt
+			})
+			if tlsErr != nil {
+				return nil, tlsErr
 			}
 
 			conn, err := (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 60 * time.Second,
-			}).DialContext(ctx, "tcp", address)
+			}).DialContext(ctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
 
 			return tls.Client(conn, &tls.Config{
-				RootCAs:      pool,
-				Certificates: []tls.Certificate{cliCrt},
+				RootCAs:      tlsPool,
+				Certificates: []tls.Certificate{tlsCrt},
 				ServerName:   serviceName,
-			}), err
+			}), nil
 		},
 	}
-	client = &http.Client{Transport: tp}
-
-	return
 }
