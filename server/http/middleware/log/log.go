@@ -1,10 +1,10 @@
 package log
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
+	"io"
 	"net/http"
-	"net/http/httputil"
 	"sync/atomic"
 	"time"
 
@@ -14,10 +14,28 @@ import (
 
 	"github.com/air-go/rpc/library/app"
 	lc "github.com/air-go/rpc/library/context"
+	"github.com/air-go/rpc/library/httputil/bodylog"
 	"github.com/air-go/rpc/library/logger"
 )
 
-func LoggerMiddleware(l logger.Logger) gin.HandlerFunc {
+type Option func(*options)
+
+type options struct {
+	bodyLogMaxBytes int
+}
+
+// WithLogBody enables request body logging truncated to maxBytes. By default
+// the request body is neither read nor logged.
+func WithLogBody(maxBytes int) Option {
+	return func(o *options) { o.bodyLogMaxBytes = maxBytes }
+}
+
+func LoggerMiddleware(l logger.Logger, opts ...Option) gin.HandlerFunc {
+	o := &options{}
+	for _, opt := range opts {
+		opt(o)
+	}
+
 	return func(c *gin.Context) {
 		ctx := logger.InitFieldsContainer(c.Request.Context())
 
@@ -28,23 +46,30 @@ func LoggerMiddleware(l logger.Logger) gin.HandlerFunc {
 		logID := logger.ExtractLogID(c.Request)
 		ctx = lc.WithLogID(ctx, logID)
 
-		// req := logger.GetRequestBody(c.Request)
-		req, _ := httputil.DumpRequest(c.Request, true)
-
-		// Next之前这里需要写入ctx，否则会丢失log、断开trace
-		logger.AddField(ctx,
+		fields := []logger.Field{
 			logger.Reflect(logger.LogID, logID),
 			logger.Reflect(logger.TraceID, lc.ValueTraceID(ctx)),
 			logger.Reflect(logger.RequestHeader, c.Request.Header),
 			logger.Reflect(logger.Method, c.Request.Method),
-			logger.Reflect(logger.Request, base64.StdEncoding.EncodeToString(req)),
 			logger.Reflect(logger.Response, make(map[string]interface{})),
 			logger.Reflect(logger.ClientIP, c.ClientIP()),
 			logger.Reflect(logger.ClientPort, 0),
 			logger.Reflect(logger.ServerIP, serverIP),
 			logger.Reflect(logger.ServerPort, app.Port()),
 			logger.Reflect(logger.API, c.Request.URL.Path),
-			logger.Reflect(logger.URI, c.Request.RequestURI))
+			logger.Reflect(logger.URI, c.Request.RequestURI),
+		}
+
+		// The request body is only read and logged when body logging is
+		// explicitly enabled, and always truncated.
+		if o.bodyLogMaxBytes > 0 && c.Request.Body != nil {
+			if s, ok := sampleRequestBody(c.Request, o.bodyLogMaxBytes); ok {
+				fields = append(fields, logger.Reflect(logger.Request, s))
+			}
+		}
+
+		// Next之前这里需要写入ctx，否则会丢失log、断开trace
+		logger.AddField(ctx, fields...)
 		c.Request = c.Request.WithContext(ctx)
 
 		var doneFlag int32
@@ -94,4 +119,19 @@ func LoggerMiddleware(l logger.Logger) gin.HandlerFunc {
 
 		c.Next()
 	}
+}
+
+// sampleRequestBody reads a truncated head of the request body for logging
+// and writes the consumed bytes back so the handler can read the whole body.
+func sampleRequestBody(req *http.Request, maxBytes int) (bodylog.Sample, bool) {
+	head, truncated, err := bodylog.ReadHead(req.Body, maxBytes)
+	if err != nil {
+		return bodylog.Sample{}, false
+	}
+
+	req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(head), req.Body))
+
+	s := bodylog.SampleBytes(head, req.Header.Get("Content-Type"), maxBytes)
+	s.Truncated = truncated
+	return s, true
 }

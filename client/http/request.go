@@ -1,7 +1,6 @@
 package http
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"mime/multipart"
@@ -126,39 +125,52 @@ func (r *MultiRequest) GetCodec() codec.Codec {
 }
 
 func (r *MultiRequest) Encode(_ interface{}) (io.Reader, error) {
-	body := bytes.NewBuffer(nil)
-	w := multipart.NewWriter(body)
-
-	if r.Values != nil {
-		for k := range r.Values {
-			if err := w.WriteField(k, r.Values.Get(k)); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	if r.Files != nil {
-		for k, f := range r.Files {
-			pw, err := w.CreateFormFile(k, f.Name)
-			if err != nil {
-				return nil, err
-			}
-			_, err = io.Copy(pw, f.Content)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := w.Close(); err != nil {
-			return nil, err
-		}
-	}
-
 	if r.Header == nil {
 		r.Header = http.Header{}
 	}
+
+	pr, pw := io.Pipe()
+	// Create the writer synchronously so the Content-Type header with its
+	// boundary is set before the request is built.
+	w := multipart.NewWriter(pw)
 	r.Header.Set("Content-Type", w.FormDataContentType())
 
-	return body, nil
+	// Stream fields and files through the pipe so the whole body, including
+	// file contents, never sits in memory at once.
+	go func() {
+		var err error
+		defer func() {
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+			_ = pw.Close()
+		}()
+
+		if r.Values != nil {
+			for k := range r.Values {
+				if err = w.WriteField(k, r.Values.Get(k)); err != nil {
+					return
+				}
+			}
+		}
+
+		if r.Files != nil {
+			for k, f := range r.Files {
+				var fw io.Writer
+				if fw, err = w.CreateFormFile(k, f.Name); err != nil {
+					return
+				}
+				if _, err = io.Copy(fw, f.Content); err != nil {
+					return
+				}
+			}
+		}
+
+		err = w.Close()
+	}()
+
+	return pr, nil
 }
 
 func (r *MultiRequest) Decode(in io.Reader, dst interface{}) error {

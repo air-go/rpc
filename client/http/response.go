@@ -22,6 +22,14 @@ type DataResponse struct {
 	response *http.Response
 	Body     interface{}
 	Codec    codec.Codec
+
+	// KeepRawBody keeps the raw response body readable via GetResponse().Body
+	// after HandleResponse. Disabled by default to avoid holding the body in
+	// memory; the raw bytes stay available through RawBody() either way for
+	// body logging.
+	KeepRawBody bool
+
+	raw []byte
 }
 
 func (resp *DataResponse) SetResponse(rsp *http.Response) {
@@ -40,10 +48,14 @@ func (resp *DataResponse) HandleResponse(ctx context.Context) (err error) {
 	}
 	_ = rsp.Body.Close()
 
-	resp.response.Body = io.NopCloser(bytes.NewBuffer(bb))
+	resp.raw = bb
+
+	if resp.KeepRawBody {
+		resp.response.Body = io.NopCloser(bytes.NewReader(bb))
+	}
 
 	if resp.Body != nil {
-		err = resp.Codec.Decode(bytes.NewBuffer(bb), &resp.Body)
+		err = resp.Codec.Decode(bytes.NewReader(bb), &resp.Body)
 	}
 
 	return
@@ -55,4 +67,10 @@ func (resp *DataResponse) GetResponse() *http.Response {
 
 func (resp *DataResponse) GetBody() interface{} {
 	return resp.Body
+}
+
+// RawBody returns the raw response bytes read by HandleResponse. It is nil
+// before HandleResponse is called.
+func (resp *DataResponse) RawBody() []byte {
+	return resp.raw
 }
