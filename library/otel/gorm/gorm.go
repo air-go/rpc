@@ -101,12 +101,5 @@ func (op *opentelemetryPlugin) Initialize(db *gorm.DB) (err error) {
 		return err
 	}
 
-	// associations
-	if err = db.Callback().Raw().Before("gorm:save_before_associations").Register(callBackBeforeName, before); err != nil {
-		return err
-	}
-	if err = db.Callback().Update().After("gorm:save_after_associations").Register(callBackAfterName, after); err != nil {
-		return err
-	}
 	return nil
 }

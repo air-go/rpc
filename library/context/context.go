@@ -11,6 +11,7 @@ const (
 	contextLogContainer
 	contextTraceID
 	contextResponseWriter
+	contextDBStats
 )
 
 // WithLogID inject log id to context
@@ -61,4 +62,14 @@ func WithResponseWriter(ctx context.Context, val interface{}) context.Context {
 // ValueResponseWriter extract response write from context
 func ValueResponseWriter(ctx context.Context) interface{} {
 	return ctx.Value(contextResponseWriter)
+}
+
+// WithDBStats inject stats of current sql to context
+func WithDBStats(ctx context.Context, val interface{}) context.Context {
+	return context.WithValue(ctx, contextDBStats, val)
+}
+
+// ValueDBStats extract stats of current sql from context
+func ValueDBStats(ctx context.Context) interface{} {
+	return ctx.Value(contextDBStats)
 }

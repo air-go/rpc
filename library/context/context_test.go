@@ -67,3 +67,16 @@ func TestValueTraceID(t *testing.T) {
 		})
 	})
 }
+
+func TestDBStats(t *testing.T) {
+	convey.Convey("TestDBStats", t, func() {
+		convey.Convey("success", func() {
+			val := &struct{}{}
+			ctx := WithDBStats(context.TODO(), val)
+			assert.Same(t, val, ValueDBStats(ctx))
+		})
+		convey.Convey("empty", func() {
+			assert.Nil(t, ValueDBStats(context.TODO()))
+		})
+	})
+}
