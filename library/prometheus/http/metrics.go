@@ -7,8 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
-
-	lp "github.com/air-go/rpc/library/prometheus"
 )
 
 type httpMetrics struct {
@@ -22,8 +20,6 @@ type httpMetrics struct {
 	working        prometheus.Gauge
 	registerer     prometheus.Registerer
 }
-
-var _ lp.Metrics = (*httpMetrics)(nil)
 
 func NewHTTPMetrics(opts ...OptionFunc) *httpMetrics {
 	opt := defaultOptions()

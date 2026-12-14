@@ -40,6 +40,17 @@ const (
 	ServerPort     = "server_port"
 	Cost           = "cost"
 	Errno          = "errno"
+	Slow           = "slow"
+	SlowThreshold  = "slow_threshold"
+
+	// 各阶段耗时与连接池字段，由 dbstage 产出，非 db 模块也可复用
+	PrepareCost = "prepare_cost"
+	ExecCost    = "exec_cost"
+	AfterCost   = "after_cost"
+	PoolMaxOpen = "pool_max_open"
+	PoolOpen    = "pool_open"
+	PoolInUse   = "pool_in_use"
+	PoolIdle    = "pool_idle"
 )
 
 type Fields struct {

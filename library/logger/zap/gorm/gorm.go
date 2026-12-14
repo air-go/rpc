@@ -3,6 +3,7 @@ package gorm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/air-go/rpc/library/app"
 	lc "github.com/air-go/rpc/library/context"
+	"github.com/air-go/rpc/library/dbstage"
 	"github.com/air-go/rpc/library/logger"
 	zapLogger "github.com/air-go/rpc/library/logger/zap"
 )
@@ -100,21 +102,48 @@ func (l *GormLogger) LogMode(level gormLogger.LogLevel) gormLogger.Interface {
 	}
 }
 
-func (l *GormLogger) Info(ctx context.Context, msg string, args ...interface{}) {}
+func (l *GormLogger) Info(ctx context.Context, msg string, args ...interface{}) {
+	if l.LogLevel >= gormLogger.Info {
+		l.logger().Info(fmt.Sprintf(msg, args...))
+	}
+}
 
-func (l *GormLogger) Warn(ctx context.Context, msg string, args ...interface{}) {}
+func (l *GormLogger) Warn(ctx context.Context, msg string, args ...interface{}) {
+	if l.LogLevel >= gormLogger.Warn {
+		l.logger().Warn(fmt.Sprintf(msg, args...))
+	}
+}
 
-func (l *GormLogger) Error(ctx context.Context, msg string, args ...interface{}) {}
+func (l *GormLogger) Error(ctx context.Context, msg string, args ...interface{}) {
+	if l.LogLevel >= gormLogger.Error {
+		l.logger().Error(fmt.Sprintf(msg, args...))
+	}
+}
 
 func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
 	if l.LogLevel <= gormLogger.Silent {
 		return
 	}
 
-	ctx = logger.ForkContextOnlyMeta(ctx)
-
 	elapsed := time.Since(begin)
 
+	switch {
+	case err != nil && l.LogLevel >= gormLogger.Error && (!l.IgnoreRecordNotFoundError || !errors.Is(err, gorm.ErrRecordNotFound)):
+		l.logger().Error(err.Error(), l.traceFields(ctx, fc, elapsed)...)
+
+	case l.SlowThreshold != 0 && elapsed > l.SlowThreshold && l.LogLevel >= gormLogger.Warn:
+		l.logger().Warn("slow sql", append(l.traceFields(ctx, fc, elapsed),
+			zap.Bool(logger.Slow, true),
+			zap.Int64(logger.SlowThreshold, l.SlowThreshold.Milliseconds()),
+		)...)
+
+	case l.LogLevel >= gormLogger.Info:
+		l.logger().Info("info", l.traceFields(ctx, fc, elapsed)...)
+	}
+}
+
+// traceFields 仅在需要输出日志时才调用 fc，避免无谓地拼接 SQL 参数
+func (l *GormLogger) traceFields(ctx context.Context, fc func() (string, int64), elapsed time.Duration) []zapcore.Field {
 	sql, rows := fc()
 	sqlSlice := strings.Split(sql, " ")
 	api := ""
@@ -133,17 +162,31 @@ func (l *GormLogger) Trace(ctx context.Context, begin time.Time, fc func() (stri
 		zap.Reflect(logger.ClientPort, app.Port()),
 	}
 
-	if err != nil && l.LogLevel >= gormLogger.Error && (!l.IgnoreRecordNotFoundError || !errors.Is(err, gorm.ErrRecordNotFound)) {
-		l.logger().Error(err.Error(), f...)
-		return
+	return append(f, stageFields(ctx)...)
+}
+
+// stageFields 展开 dbstage 写入 ctx 的各阶段耗时与连接池状态，未启用 dbstage 时不输出
+func stageFields(ctx context.Context) []zapcore.Field {
+	stats, ok := lc.ValueDBStats(ctx).(*dbstage.Stats)
+	if !ok {
+		return nil
 	}
 
-	if l.SlowThreshold != 0 && elapsed > l.SlowThreshold {
-		l.logger().Warn("warn", f...)
-		return
+	ms := func(d time.Duration) float64 {
+		return float64(d) / float64(time.Millisecond)
 	}
 
-	l.logger().Info("info", f...)
+	return []zapcore.Field{
+		zap.String(logger.ServerIP, stats.ServerIP),
+		zap.String(logger.ServerPort, stats.ServerPort),
+		zap.Float64(logger.PrepareCost, ms(stats.Prepare)),
+		zap.Float64(logger.ExecCost, ms(stats.Execute)),
+		zap.Float64(logger.AfterCost, ms(stats.After)),
+		zap.Int(logger.PoolMaxOpen, stats.Pool.MaxOpenConnections),
+		zap.Int(logger.PoolOpen, stats.Pool.OpenConnections),
+		zap.Int(logger.PoolInUse, stats.Pool.InUse),
+		zap.Int(logger.PoolIdle, stats.Pool.Idle),
+	}
 }
 
 func (l *GormLogger) logger() *zap.Logger {
